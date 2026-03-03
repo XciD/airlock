@@ -3,10 +3,102 @@
  *
  * These hooks provide a way to subscribe to real-time events from the daemon
  * and trigger refreshes when relevant events occur.
+ *
+ * Supports three modes:
+ * - Tauri: native event system
+ * - Browser + airlock-web: SSE via /api/events
+ * - Browser without backend: 3s polling fallback
  */
 
 import { useEffect, useCallback, useRef } from 'react';
 import { isTauri } from '@/lib/tauri';
+
+// =============================================================================
+// SSE singleton for browser mode with airlock-web
+// =============================================================================
+
+type SSECallback = (data: Record<string, unknown>) => void;
+
+let sseEventSource: EventSource | null = null;
+let sseConnecting = false;
+const sseListeners = {
+  all: new Set<SSECallback>(),
+  typed: new Map<string, Set<SSECallback>>(),
+};
+
+function ensureSSE(): void {
+  if (sseEventSource || sseConnecting || isTauri) return;
+  sseConnecting = true;
+
+  const es = new EventSource('/api/events');
+
+  es.onopen = () => {
+    sseConnecting = false;
+    sseEventSource = es;
+  };
+
+  es.onmessage = (e) => {
+    try {
+      const data = JSON.parse(e.data) as Record<string, unknown>;
+      // Dispatch to ALL listeners
+      sseListeners.all.forEach((cb) => cb(data));
+      // Dispatch to type-specific listeners
+      const eventType = data.type as string | undefined;
+      if (eventType) {
+        sseListeners.typed.get(eventType)?.forEach((cb) => cb(data));
+      }
+    } catch {
+      // ignore parse errors
+    }
+  };
+
+  es.onerror = () => {
+    sseConnecting = false;
+    sseEventSource = null;
+    es.close();
+    // Auto-reconnect after 3s
+    setTimeout(() => ensureSSE(), 3000);
+  };
+}
+
+function addSSEListener(type: string | null, cb: SSECallback): () => void {
+  ensureSSE();
+  if (type === null) {
+    sseListeners.all.add(cb);
+    return () => { sseListeners.all.delete(cb); };
+  }
+  if (!sseListeners.typed.has(type)) {
+    sseListeners.typed.set(type, new Set());
+  }
+  sseListeners.typed.get(type)!.add(cb);
+  return () => { sseListeners.typed.get(type)?.delete(cb); };
+}
+
+/** Map airlock:// event names to SSE event type strings */
+function eventNameToType(eventName: string): string | null {
+  const mapping: Record<string, string> = {
+    'airlock://run-created': 'RunCreated',
+    'airlock://run-updated': 'RunUpdated',
+    'airlock://job-started': 'JobStarted',
+    'airlock://job-completed': 'JobCompleted',
+    'airlock://step-started': 'StepStarted',
+    'airlock://step-completed': 'StepCompleted',
+    'airlock://run-completed': 'RunCompleted',
+    'airlock://log-chunk': 'LogChunk',
+    'airlock://event': null, // all events
+  };
+  // Try exact match first
+  if (eventName in mapping) return mapping[eventName] ?? null;
+  return null;
+}
+
+/** Check if SSE is available (airlock-web backend running) */
+function isSSEAvailable(): boolean {
+  // If we already have a connection or are connecting, it's available
+  if (sseEventSource || sseConnecting) return true;
+  // Try to connect - the ensureSSE will handle failures gracefully
+  return false;
+}
 
 // Event types matching the Rust AirlockEvent enum
 export interface RunCreatedEvent {
@@ -108,25 +200,25 @@ export function useAirlockEvent<T>(eventName: string, callback: (payload: T) => 
   callbackRef.current = callback;
 
   useEffect(() => {
-    // Skip in browser mode - events only work in Tauri
-    if (!isTauri) {
-      return;
+    if (isTauri) {
+      // Tauri: use native event system
+      let unlisten: (() => void) | undefined;
+      import('@tauri-apps/api/event').then(({ listen }) => {
+        listen<T>(eventName, (event) => {
+          callbackRef.current(event.payload);
+        }).then((unlistenFn) => {
+          unlisten = unlistenFn;
+        });
+      });
+      return () => { unlisten?.(); };
     }
 
-    let unlisten: (() => void) | undefined;
-
-    // Dynamically import Tauri's event API
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<T>(eventName, (event) => {
-        callbackRef.current(event.payload);
-      }).then((unlistenFn) => {
-        unlisten = unlistenFn;
-      });
+    // Browser: use SSE
+    const type = eventNameToType(eventName);
+    const removeListener = addSSEListener(type, (data) => {
+      callbackRef.current(data as T);
     });
-
-    return () => {
-      unlisten?.();
-    };
+    return removeListener;
   }, [eventName]);
 }
 
@@ -221,35 +313,52 @@ export function useRefreshOnEvents(refresh: () => void, options: RefreshOnEvents
   );
 
   useEffect(() => {
-    // In browser mode, simulate events with periodic polling
-    if (!isTauri) {
+    if (isTauri) {
+      // Tauri: use native event system
+      const unlistenPromises: Promise<() => void>[] = [];
+
+      import('@tauri-apps/api/event').then(({ listen }) => {
+        for (const eventName of events) {
+          const promise = listen<Record<string, unknown>>(eventName, (event) => {
+            if (shouldRefresh(event.payload)) {
+              debouncedRefresh();
+            }
+          });
+          unlistenPromises.push(promise);
+        }
+      });
+
+      return () => {
+        Promise.all(unlistenPromises).then((unlistenFns) => {
+          unlistenFns.forEach((unlisten) => unlisten());
+        });
+        if (debounceTimer.current) {
+          clearTimeout(debounceTimer.current);
+        }
+      };
+    }
+
+    // Browser: use SSE for real-time events
+    const removers: (() => void)[] = [];
+
+    // Listen to ALL events via SSE and filter locally
+    const removeAll = addSSEListener(null, (data) => {
+      if (shouldRefresh(data)) {
+        debouncedRefresh();
+      }
+    });
+    removers.push(removeAll);
+
+    // If SSE is not available, also set up polling fallback
+    if (!isSSEAvailable()) {
       const interval = setInterval(() => {
         refreshRef.current();
       }, 3000);
-      return () => clearInterval(interval);
+      removers.push(() => clearInterval(interval));
     }
 
-    const unlistenPromises: Promise<() => void>[] = [];
-
-    // Listen to each event type
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      for (const eventName of events) {
-        const promise = listen<Record<string, unknown>>(eventName, (event) => {
-          if (shouldRefresh(event.payload)) {
-            debouncedRefresh();
-          }
-        });
-        unlistenPromises.push(promise);
-      }
-    });
-
     return () => {
-      // Cleanup: unlisten from all events
-      Promise.all(unlistenPromises).then((unlistenFns) => {
-        unlistenFns.forEach((unlisten) => unlisten());
-      });
-
-      // Clear any pending debounce
+      removers.forEach((r) => r());
       if (debounceTimer.current) {
         clearTimeout(debounceTimer.current);
       }
@@ -279,32 +388,41 @@ export function useLogChunkEvents(
   callbackRef.current = onChunk;
 
   useEffect(() => {
-    // Skip in browser mode
-    if (!isTauri) {
-      return;
+    if (isTauri) {
+      // Tauri: use native event system
+      let unlisten: (() => void) | undefined;
+
+      import('@tauri-apps/api/event').then(({ listen }) => {
+        listen<LogChunkEvent>(AIRLOCK_EVENTS.LOG_CHUNK, (event) => {
+          const chunk = event.payload;
+          if (
+            chunk.repo_id === repoId &&
+            chunk.run_id === runId &&
+            chunk.job_key === jobKey &&
+            chunk.step_name === stepName
+          ) {
+            callbackRef.current(chunk);
+          }
+        }).then((unlistenFn) => {
+          unlisten = unlistenFn;
+        });
+      });
+
+      return () => { unlisten?.(); };
     }
 
-    let unlisten: (() => void) | undefined;
-
-    import('@tauri-apps/api/event').then(({ listen }) => {
-      listen<LogChunkEvent>(AIRLOCK_EVENTS.LOG_CHUNK, (event) => {
-        const chunk = event.payload;
-        // Filter by repo, run, job, and step
-        if (
-          chunk.repo_id === repoId &&
-          chunk.run_id === runId &&
-          chunk.job_key === jobKey &&
-          chunk.step_name === stepName
-        ) {
-          callbackRef.current(chunk);
-        }
-      }).then((unlistenFn) => {
-        unlisten = unlistenFn;
-      });
+    // Browser: use SSE for log chunks
+    const removeListener = addSSEListener('LogChunk', (data) => {
+      const chunk = data as unknown as LogChunkEvent;
+      if (
+        chunk.repo_id === repoId &&
+        chunk.run_id === runId &&
+        chunk.job_key === jobKey &&
+        chunk.step_name === stepName
+      ) {
+        callbackRef.current(chunk);
+      }
     });
-
-    return () => {
-      unlisten?.();
-    };
+    return removeListener;
   }, [repoId, runId, jobKey, stepName]);
 }

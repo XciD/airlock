@@ -1,15 +1,52 @@
 /**
- * Tauri API wrapper with mock support for browser-only testing.
+ * Tauri API wrapper with web and mock support.
  *
- * When running in a browser (via `npm run dev`), this module provides
- * mock responses for all Tauri IPC commands, allowing UI development
- * without the full Tauri backend.
+ * - In Tauri (desktop): uses native IPC
+ * - In browser with airlock-web running: uses HTTP fetch to /api/rpc
+ * - In browser without backend: falls back to mock data
  */
 
 import * as mockData from './mock-data';
 
 // Check if we're running inside Tauri (v2 uses __TAURI_INTERNALS__)
 export const isTauri = '__TAURI__' in window || '__TAURI_INTERNALS__' in window;
+
+// Detect if airlock-web backend is available (set on first successful fetch)
+let webBackendAvailable: boolean | null = null;
+
+/**
+ * Check if the airlock-web HTTP backend is reachable.
+ * Caches the result after the first check.
+ */
+async function isWebBackendAvailable(): Promise<boolean> {
+  if (webBackendAvailable !== null) return webBackendAvailable;
+  try {
+    const res = await fetch('/api/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cmd: 'check_health', args: {} }),
+    });
+    webBackendAvailable = res.ok;
+  } catch {
+    webBackendAvailable = false;
+  }
+  return webBackendAvailable;
+}
+
+/**
+ * Invoke a command via the airlock-web HTTP backend.
+ */
+async function webInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const res = await fetch('/api/rpc', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cmd, args: args ?? {} }),
+  });
+
+  const json = await res.json();
+  if (json.error) throw new Error(json.error.message);
+  return json.result as T;
+}
 
 // Simulated delay for mock responses (ms)
 const MOCK_DELAY = 150;
@@ -168,16 +205,21 @@ async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
 }
 
 /**
- * Universal invoke function that uses Tauri's invoke when available,
- * or falls back to mock data when running in a browser.
+ * Universal invoke function.
+ * Priority: Tauri native > airlock-web HTTP > mock data
  */
 export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (isTauri) {
-    // Dynamically import Tauri's invoke to avoid errors in browser
+    // Desktop: use Tauri's native IPC
     const { invoke: tauriInvoke } = await import('@tauri-apps/api/core');
     return tauriInvoke<T>(cmd, args);
-  } else {
-    console.log(`[Mock Mode] invoke("${cmd}", ${JSON.stringify(args)})`);
-    return mockInvoke<T>(cmd, args);
   }
+
+  // Browser: try airlock-web backend first, fall back to mocks
+  if (await isWebBackendAvailable()) {
+    return webInvoke<T>(cmd, args);
+  }
+
+  console.log(`[Mock Mode] invoke("${cmd}", ${JSON.stringify(args)})`);
+  return mockInvoke<T>(cmd, args);
 }

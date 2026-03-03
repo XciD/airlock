@@ -5,6 +5,7 @@ members = [
   "crates/airlock-cli",
   "crates/airlock-daemon",
   "crates/airlock-app/src-tauri",
+  "crates/airlock-web",
   "crates/airlock-fixtures",
 ]
 

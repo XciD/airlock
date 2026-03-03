@@ -35,6 +35,9 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    proxy: {
+      '/api': 'http://localhost:3100',
+    },
   },
   build: {
     target: ['es2022', 'chrome100', 'safari16.4'],

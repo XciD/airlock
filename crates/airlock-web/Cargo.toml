@@ -1,0 +1,41 @@
+[package]
+name = "airlock-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP bridge for accessing Airlock from mobile browsers"
+
+[[bin]]
+name = "airlock-web"
+path = "src/main.rs"
+
+[dependencies]
+# Web framework
+axum = { version = "0.7", features = ["macros"] }
+tokio = { workspace = true }
+tokio-stream = "0.1"
+tower-http = { version = "0.5", features = ["cors", "fs"] }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# IPC communication with daemon
+interprocess = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+
+# Logging
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Path handling
+dirs = { workspace = true }
+
+# Internal crates
+airlock-core = { workspace = true }
+
+# Async utilities
+futures = { workspace = true }
